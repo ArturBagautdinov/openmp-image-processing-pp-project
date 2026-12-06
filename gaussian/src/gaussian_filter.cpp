@@ -18,6 +18,7 @@ struct Image {
     int width;
     int height;
     Pixels pixels;
+    int channels = 1;
 };
 
 int positive_int(const std::string& value, const std::string& name) {
@@ -35,14 +36,16 @@ std::string header_token(std::istream& in) {
     std::string token;
     for (int c = in.peek(); c != EOF && c != '#' && !std::isspace(c); c = in.peek())
         token.push_back(static_cast<char>(in.get()));
-    if (token.empty()) throw std::runtime_error("Неполный заголовок PGM");
+    if (token.empty()) throw std::runtime_error("Неполный заголовок изображения");
     return token;
 }
 
-Image read_pgm(const std::string& path) {
+Image read_image(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("Не удалось открыть " + path);
-    if (header_token(in) != "P5") throw std::runtime_error("Требуется бинарный PGM P5");
+    const std::string format = header_token(in);
+    if (format != "P5" && format != "P6") throw std::runtime_error("Требуется PGM P5 или PPM P6");
+    const int channels = format == "P6" ? 3 : 1;
     const int w = positive_int(header_token(in), "Ширина");
     const int h = positive_int(header_token(in), "Высота");
     if (header_token(in) != "255") throw std::runtime_error("Требуется maxval 255");
@@ -54,7 +57,7 @@ Image read_pgm(const std::string& path) {
             throw std::runtime_error("Пропущен разделитель перед пикселями");
         if (separator == '\r' && in.peek() == '\n') in.get();
     }
-    const auto count = static_cast<std::uint64_t>(w) * h;
+    const auto count = static_cast<std::uint64_t>(w) * h * channels;
     const auto start = in.tellg();
     in.seekg(0, std::ios::end);
     const auto available = in.tellg() - start;
@@ -62,15 +65,15 @@ Image read_pgm(const std::string& path) {
         throw std::runtime_error("Недостаточно данных пикселей в " + path);
     if (count > Pixels().max_size()) throw std::runtime_error("Изображение слишком велико");
     in.seekg(start);
-    Image image{w, h, Pixels(static_cast<std::size_t>(count))};
+    Image image{w, h, Pixels(static_cast<std::size_t>(count)), channels};
     if (!in.read(reinterpret_cast<char*>(image.pixels.data()), count))
         throw std::runtime_error("Ошибка чтения " + path);
     return image;
 }
 
-void write_pgm(const std::string& path, const Image& image) {
+void write_image(const std::string& path, const Image& image) {
     std::ofstream out(path, std::ios::binary);
-    out << "P5\n" << image.width << ' ' << image.height << "\n255\n";
+    out << (image.channels == 3 ? "P6\n" : "P5\n") << image.width << ' ' << image.height << "\n255\n";
     out.write(reinterpret_cast<const char*>(image.pixels.data()), image.pixels.size());
     out.close();
     if (!out) throw std::runtime_error("Не удалось записать " + path);
@@ -78,7 +81,7 @@ void write_pgm(const std::string& path, const Image& image) {
 
 struct Kernel {
     std::vector<int> weights;
-    int divisor; 
+    int divisor;  // Сумма всех весов двумерного ядра.
 };
 
 Kernel make_kernel(int size) {
@@ -90,21 +93,32 @@ Kernel make_kernel(int size) {
     }
 }
 
-void blur_row(const Image& src, Pixels& dst, int y, const Kernel& kernel) {
+template<int Channels>
+void blur_channels(const Image& src, Pixels& dst, int y, const Kernel& kernel) {
     const int size = static_cast<int>(kernel.weights.size());
     const int radius = size / 2;
     const std::size_t width = src.width;
     for (int x = 0; x < src.width; ++x) {
-        int sum = 0;
+        int sums[Channels]{};
         for (int i = 0; i < size; ++i) {
             const auto row = std::clamp<std::int64_t>(std::int64_t(y) + i - radius, 0, src.height - 1);
             for (int j = 0; j < size; ++j) {
                 const auto col = std::clamp<std::int64_t>(std::int64_t(x) + j - radius, 0, src.width - 1);
-                sum += kernel.weights[i] * kernel.weights[j] * src.pixels[row * width + col];
+                const int weight = kernel.weights[i] * kernel.weights[j];
+                const auto offset = (row * width + col) * Channels;
+                for (int c = 0; c < Channels; ++c)
+                    sums[c] += weight * src.pixels[offset + c];
             }
         }
-        dst[y * width + x] = static_cast<std::uint8_t>((sum + kernel.divisor / 2) / kernel.divisor);
+        const auto offset = (y * width + x) * Channels;
+        for (int c = 0; c < Channels; ++c)
+            dst[offset + c] = static_cast<std::uint8_t>((sums[c] + kernel.divisor / 2) / kernel.divisor);
     }
+}
+
+void blur_row(const Image& src, Pixels& dst, int y, const Kernel& kernel) {
+    if (src.channels == 3) blur_channels<3>(src, dst, y, kernel);
+    else blur_channels<1>(src, dst, y, kernel);
 }
 
 void gaussian_seq(const Image& src, Pixels& dst, const Kernel& kernel) {
@@ -146,6 +160,10 @@ void self_test() {
         check_case("1x1", {1, 1, {73}}, {73}, size);
         check_case("постоянное поле", {4, 3, Pixels(12, 255)}, Pixels(12, 255), size);
     }
+    const Image rgb{2, 1, {0, 64, 255, 128, 64, 0}, 3};
+    check_case("RGB 3x3", rgb, {32, 64, 191, 96, 64, 64}, 3);
+    check_case("RGB 5x5", rgb, {40, 64, 175, 88, 64, 80}, 5);
+    check_case("RGB 7x7", rgb, {44, 64, 167, 84, 64, 88}, 7);
     const Image line{7, 1, {0, 0, 0, 128, 0, 0, 0}};
     check_case("импульс 5x5", line, {0, 8, 32, 48, 32, 8, 0}, 5);
     check_case("импульс 7x7", line, {2, 12, 30, 40, 30, 12, 2}, 7);
@@ -164,9 +182,10 @@ void self_test() {
 }
 
 void usage(std::ostream& out) {
-    out << "Размытие Гаусса, K = 3, 5 или 7 (по умолчанию 3), PGM P5 (maxval 255)\n"
+    out << "Размытие Гаусса, K = 3, 5 или 7 (по умолчанию 3), PGM P5 или PPM P6 (maxval 255)\n"
         << "  ./gaussian_filter input.pgm output.pgm seq [K]\n"
         << "  ./gaussian_filter input.pgm output.pgm omp [K] THREADS\n"
+        << "  ./gaussian_filter photo.ppm blurred.ppm omp 7 4\n"
         << "  ./gaussian_filter --self-test\n";
 }
 
@@ -183,8 +202,8 @@ int main(int argc, char** argv) {
         const int size = argc == base_argc ? 3 : positive_int(argv[4], "Размер окна");
         const Kernel kernel = make_kernel(size);
         const int requested = mode == "omp" ? positive_int(argv[argc - 1], "Число потоков") : 1;
-        const Image src = read_pgm(argv[1]);
-        Image dst{src.width, src.height, Pixels(src.pixels.size())};
+        const Image src = read_image(argv[1]);
+        Image dst{src.width, src.height, Pixels(src.pixels.size()), src.channels};
 
         int actual = 1;
         const double start = omp_get_wtime();
@@ -192,7 +211,7 @@ int main(int argc, char** argv) {
         else actual = gaussian_omp(src, dst.pixels, kernel, requested);
         const double ms = (omp_get_wtime() - start) * 1000.0;
 
-        write_pgm(argv[2], dst);
+        write_image(argv[2], dst);
         std::cout << "size=" << src.width << 'x' << src.height << " kernel=" << size << 'x' << size << " mode=" << mode
                   << " requested_threads=" << requested << " actual_threads=" << actual
                   << " time_ms=" << std::fixed << std::setprecision(6) << ms
